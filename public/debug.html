@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jeu 49 - page de test du serveur</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; max-width: 780px; margin: 1rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.2rem; } section { border: 1px solid #ccc; border-radius: 8px; padding: .6rem .8rem; margin: .6rem 0; }
+  button { margin: .15rem; padding: .35rem .7rem; } .card { font-size: 1.1rem; min-width: 3.2rem; }
+  #total { font-size: 2.4rem; font-weight: bold; } #log { height: 12rem; overflow: auto; background: #111; color: #9f9; padding: .5rem; font: 12px monospace; white-space: pre-wrap; }
+  .me { font-weight: bold; } .off { color: #a00; }
+</style>
+</head>
+<body>
+<h1>Jeu 49 — page de test du serveur</h1>
+<p>Ouvre cette page dans deux onglets pour jouer à deux (une session par onglet).</p>
+<section id="login">
+  <input id="name" placeholder="Pseudo (2 à 16 caractères)" maxlength="16">
+  <button id="connect">Se connecter</button>
+</section>
+<section id="lobby" hidden>
+  <div>Connecté : <span id="me" class="me"></span></div>
+  <button id="create">Créer une table</button>
+  <input id="code" placeholder="Code (6 caractères)" maxlength="6" size="10">
+  <button id="join">Rejoindre</button>
+  <button id="leave">Quitter</button>
+  <button id="start">Lancer la partie</button>
+  <div id="table"></div>
+</section>
+<section id="game" hidden>
+  <div>Terrain : <span id="total">0</span> / 49 — <span id="turn"></span> — <span id="timer"></span></div>
+  <div id="players"></div>
+  <div>Dernière carte posée : <span id="last">—</span> · Pioche : <span id="draw"></span> · Défausse : <span id="discard"></span></div>
+  <div>Ma main : <span id="hand"></span></div>
+</section>
+<section><div id="log"></div></section>
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const SUITS = { S: '♠', H: '♥', D: '♦', C: '♣' };
+const label = (c) => (c.rank === 'JOKER' ? 'Joker' : c.rank + SUITS[c.suit]);
+let socket, myId, game = null, table = null;
+const log = (m) => { const l = $('log'); l.textContent += m + '\n'; l.scrollTop = l.scrollHeight; };
+
+function connect() {
+  const token = sessionStorage.getItem('jeu49-token');
+  socket = io({ auth: token ? { token } : { name: $('name').value } });
+  socket.on('connect_error', (e) => {
+    log('Connexion refusée : ' + e.message);
+    if (e.message === 'INVALID_TOKEN') sessionStorage.removeItem('jeu49-token');
+  });
+  socket.on('session', (s) => {
+    sessionStorage.setItem('jeu49-token', s.token);
+    myId = s.playerId; $('me').textContent = s.name + (s.resumed ? ' (session reprise)' : '');
+    $('login').hidden = true; $('lobby').hidden = false;
+    table = s.snapshot.table; game = s.snapshot.game; render();
+  });
+  socket.on('table_updated', (t) => { table = t; render(); });
+  for (const ev of ['game_started', 'game_state']) socket.on(ev, (g) => { game = g; render(); });
+  for (const ev of ['card_played', 'player_eliminated', 'pile_reshuffled', 'turn_started', 'game_over'])
+    socket.on(ev, (d) => log(ev + ' ' + JSON.stringify(d)));
+}
+
+function ask(event, payload) {
+  socket.emit(event, payload, (r) => { if (!r.ok) log('Erreur ' + r.error.code); });
+}
+
+function render() {
+  const t = $('table'); t.textContent = '';
+  if (table) {
+    t.append('Table ' + table.code + ' (' + table.status + ', max ' + table.maxPlayers + ') : ');
+    for (const m of table.members) {
+      const s = document.createElement('span');
+      s.textContent = m.name + (m.isHost ? ' ★' : '') + ' [' + m.wins + ' victoire(s)] ';
+      if (!m.connected) s.className = 'off';
+      t.append(s);
+    }
+  }
+  $('game').hidden = !game;
+  if (!game) return;
+  $('total').textContent = game.total;
+  $('turn').textContent = game.status === 'finished'
+    ? 'Partie terminée, vainqueur : ' + (game.players.find((p) => p.playerId === game.winnerId) || {}).name
+    : 'Tour ' + game.turn + ' : ' + (game.players.find((p) => p.playerId === game.currentPlayerId) || {}).name;
+  $('players').textContent = game.players.map((p) => p.name + ' (' + p.status + ', ' + p.handCount + ' cartes' + (p.connected ? '' : ', déconnecté') + ')').join(' · ');
+  $('last').textContent = game.lastPlayed ? label(game.lastPlayed) : '—';
+  $('draw').textContent = game.drawCount; $('discard').textContent = game.discardCount;
+  const hand = $('hand'); hand.textContent = '';
+  for (const c of game.hand) {
+    const b = document.createElement('button'); b.className = 'card'; b.textContent = label(c);
+    b.disabled = game.currentPlayerId !== myId;
+    b.onclick = () => {
+      let jokerValue;
+      if (c.rank === 'JOKER') { jokerValue = Number(prompt('Valeur du Joker (0 à 49) ?', String(game.total))); }
+      ask('play_card', { cardId: c.id, jokerValue });
+    };
+    hand.append(b);
+  }
+}
+
+setInterval(() => {
+  $('timer').textContent = game && game.deadline ? Math.max(0, Math.ceil((game.deadline - Date.now()) / 1000)) + ' s' : '';
+}, 250);
+
+$('connect').onclick = connect;
+$('create').onclick = () => ask('create_table', {});
+$('join').onclick = () => ask('join_table', { code: $('code').value });
+$('leave').onclick = () => { ask('leave_table'); game = null; table = null; render(); };
+$('start').onclick = () => ask('start_game');
+if (sessionStorage.getItem('jeu49-token')) connect();
+</script>
+</body>
+</html>

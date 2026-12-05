@@ -1,0 +1,31 @@
+{
+  "name": "jeu49-serveur",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "Jeu 49 : moteur de règles, serveur temps réel (Express, Socket.io) et front React",
+  "scripts": {
+    "start": "tsx src/serveur/main.ts",
+    "dev": "tsx watch src/serveur/main.ts",
+    "test": "node --import tsx --test src/engine.test.ts src/serveur/tables.test.ts src/serveur/serveur.test.ts",
+    "test:moteur": "node --import tsx --test src/engine.test.ts",
+    "simulate": "tsx src/simulate.ts",
+    "typecheck": "tsc --noEmit",
+    "install:client": "npm --prefix client install",
+    "build:client": "npm --prefix client run build",
+    "test:client": "npm --prefix client test",
+    "test:all": "npm test && npm run test:client",
+    "start:prod": "npm run build:client && npm start"
+  },
+  "dependencies": {
+    "express": "^4.21.0",
+    "socket.io": "^4.8.0"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.0.0",
+    "socket.io-client": "^4.8.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}
