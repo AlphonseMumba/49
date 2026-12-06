@@ -1,7 +1,7 @@
 import { motion } from 'framer-motion';
 import { useGame } from '../game';
 
-const REASONS = { over49: 'a dépassé 49', timeout: 'deux délais dépassés', disconnect: 'déconnecté' } as const;
+const REASONS = { over49: 'a dépassé 49', timeout: 'absent trop longtemps', disconnect: 'déconnecté', kicked: 'exclu par l\'hôte' } as const;
 
 export function GameOver({ openRules }: { openRules: () => void }) {
   const game = useGame((s) => s.game)!;

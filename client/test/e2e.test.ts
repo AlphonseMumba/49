@@ -8,7 +8,7 @@ type Store = StoreApi<GameStoreState>;
 const opened: { stores: Store[]; closers: (() => Promise<void>)[] } = { stores: [], closers: [] };
 
 async function boot(config = {}) {
-  const srv = createGameServer({ config: { turnMs: 10_000, reconnectGraceMs: 5_000, ...config }, clientDir: false });
+  const srv = createGameServer({ config: { reconnectGraceMs: 5_000, ...config }, clientDir: false });
   const port = await srv.listen(0, '127.0.0.1');
   opened.closers.push(() => srv.close());
   return `http://127.0.0.1:${port}`;
@@ -70,7 +70,7 @@ describe('front ↔ serveur réel', () => {
     await until(() => a.getState().table!.members.length === 3);
 
     expect(await b.getState().startGame()).toBe(false);
-    expect(b.getState().toast?.text).toBe("Seul l'hôte peut lancer la partie.");
+    expect(b.getState().toast?.text).toBe("Seul l'hôte de la table peut faire cela.");
 
     [a, b, c].forEach((s) => autoplay(s, Math.random));
     expect(await a.getState().startGame()).toBe(true);
@@ -94,7 +94,7 @@ describe('front ↔ serveur réel', () => {
     expect(a.getState().eliminations.length).toBeLessThanOrEqual(2);
   });
 
-  it('chronomètre : le décalage d\'horloge est calculé et l\'échéance est dans le futur du serveur', async () => {
+  it('plus de décompte : la partie ne contient aucune échéance, le tour attend le joueur', async () => {
     const url = await boot();
     const [a, b] = [newStore(url), newStore(url)];
     await a.getState().connect('Alpha');
@@ -105,10 +105,77 @@ describe('front ↔ serveur réel', () => {
     await a.getState().startGame();
     await until(() => a.getState().game !== null);
     const g = a.getState().game!;
-    expect(Math.abs(a.getState().clockSkewMs)).toBeLessThan(2000);
-    expect(g.deadline!).toBeGreaterThan(g.serverTime);
-    expect(g.deadline! - g.serverTime).toBeLessThanOrEqual(10_000);
+    expect('deadline' in g).toBe(false);
     expect(g.direction).toBe('anticlockwise');
+    await new Promise((r) => setTimeout(r, 300));
+    expect(a.getState().game!.status).toBe('playing');
+    expect(a.getState().idleWarning).toBeNull();
+  });
+
+  it('partie solo contre des bots : un clic, les bots jouent seuls et sont reconnaissables', async () => {
+    const url = await boot({ botDelayMinMs: 5, botDelayMaxMs: 10, botFastDelayMs: 5 });
+    const a = newStore(url);
+    autoplay(a, Math.random);
+    await a.getState().connect('Alpha');
+    expect(await a.getState().playSolo(3, 'hard')).toBe(true);
+    await until(() => a.getState().game !== null);
+    expect(selectPhase(a.getState())).toBe('game');
+    const game = a.getState().game!;
+    expect(game.players).toHaveLength(4);
+    expect(game.players.filter((p) => p.isBot)).toHaveLength(3);
+    expect(a.getState().table!.members.filter((m) => m.isBot && m.botLevel === 'hard')).toHaveLength(3);
+    await until(() => a.getState().gameOver !== null, 15_000);
+    expect(a.getState().eliminations.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('bots dans la salle d\'attente : ajout, retrait, exclusion d\'un joueur', async () => {
+    const url = await boot();
+    const [a, b] = [newStore(url), newStore(url)];
+    await a.getState().connect('Alpha');
+    await b.getState().connect('Bravo');
+    await a.getState().createTable(4);
+    await until(() => a.getState().table !== null);
+    await b.getState().joinTable(a.getState().table!.code);
+    await until(() => a.getState().table!.members.length === 2);
+
+    expect(await b.getState().addBot('easy')).toBe(false);
+    expect(b.getState().toast?.text).toBe("Seul l'hôte de la table peut faire cela.");
+    expect(await a.getState().addBot('easy')).toBe(true);
+    await until(() => a.getState().table!.members.length === 3);
+    const bot = a.getState().table!.members.find((m) => m.isBot)!;
+    expect(bot.botLevel).toBe('easy');
+    expect(await a.getState().removeBot(bot.playerId)).toBe(true);
+    await until(() => a.getState().table!.members.length === 2);
+
+    expect(await a.getState().kickPlayer(b.getState().session!.playerId)).toBe(true);
+    await until(() => selectPhase(b.getState()) === 'lobby');
+    expect(b.getState().toast?.text).toBe("Vous avez été exclu de la table par l'hôte.");
+  });
+
+  it('relance d\'inactivité : le joueur absent la reçoit, « je suis là » la ferme, sinon il est éliminé', async () => {
+    const url = await boot({ idleNudgeMs: 120, idleForfeitMs: 400 });
+    const [a, b] = [newStore(url), newStore(url)];
+    await a.getState().connect('Alpha');
+    await b.getState().connect('Bravo');
+    await a.getState().createTable(2);
+    await until(() => a.getState().table !== null);
+    await b.getState().joinTable(a.getState().table!.code);
+    await a.getState().startGame();
+    await until(() => a.getState().game !== null && b.getState().game !== null);
+    const currentId = a.getState().game!.currentPlayerId!;
+    const [idle, other] = currentId === a.getState().session!.playerId ? [a, b] : [b, a];
+
+    await until(() => idle.getState().idleWarning !== null);
+    expect(idle.getState().idleWarning!.forfeitInMs).toBe(280);
+    await until(() => other.getState().game!.players.find((p) => p.playerId === currentId)!.idle);
+    await idle.getState().stillHere();
+    expect(idle.getState().idleWarning).toBeNull();
+    await until(() => !other.getState().game!.players.find((p) => p.playerId === currentId)!.idle);
+
+    // Sans nouvelle réponse : relance, puis élimination.
+    await until(() => other.getState().gameOver !== null, 3000);
+    expect(other.getState().gameOver!.winnerId).toBe(other.getState().session!.playerId);
+    expect(other.getState().eliminations[0].reason).toBe('timeout');
   });
 
   it('reprise de session avec le jeton : table, partie et main restituées', async () => {

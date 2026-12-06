@@ -68,7 +68,8 @@ export function RulesModal({ onClose }: { onClose: () => void }) {
           <li>Le tour passe au joueur suivant, dans le sens anti-horaire. Le sens ne change jamais.</li>
         </ol>
         <p className="mt-2 text-sm leading-6">
-          Vous avez <b>20 secondes</b> par tour. Passé ce délai, le serveur joue à votre place ; un deuxième délai consécutif vous élimine.
+          <b>Pas de limite de temps</b> : prenez le temps de réfléchir. Un halo doré entoure l'écran quand c'est à vous. Si un joueur reste absent plus de
+          3 minutes, la table lui demande s'il est toujours là ; sans réponse à 5 minutes, il est éliminé, et l'hôte peut aussi l'exclure.
         </p>
 
         <h3 className="mt-4 text-xs font-bold uppercase tracking-widest text-on-surface-variant">Élimination</h3>
@@ -81,6 +82,7 @@ export function RulesModal({ onClose }: { onClose: () => void }) {
         <ul className="mt-1 list-disc space-y-1 pl-5 text-sm leading-6">
           <li>Un Joker fixé à 47, 48 ou 49 met le joueur suivant en danger : à 49, seuls le 9, le 10 et le Joker le sauvent.</li>
           <li>Gardez vos 9 et 10 pour les moments où le total est élevé.</li>
+          <li>Seul contre des bots ? Trois niveaux : facile, normal, difficile. Ils ne voient jamais votre main.</li>
         </ul>
         <button type="button" onClick={onClose} className="mt-5 min-h-12 w-full rounded-lg bg-primary font-bold text-on-primary hover:bg-primary-container">
           J'ai compris

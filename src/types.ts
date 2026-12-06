@@ -40,7 +40,7 @@ export type Rng = () => number;
 
 export type GameEvent =
   | { type: 'card_played'; playerId: string; card: Card; jokerValue?: number; from: number; to: number }
-  | { type: 'player_eliminated'; playerId: string; reason: 'over49' | 'timeout' | 'disconnect'; attemptedTotal?: number }
+  | { type: 'player_eliminated'; playerId: string; reason: 'over49' | 'timeout' | 'disconnect' | 'kicked'; attemptedTotal?: number }
   | { type: 'pile_reshuffled'; size: number }
   | { type: 'turn_started'; playerId: string; turn: number }
   | { type: 'game_over'; winnerId: string };

@@ -213,8 +213,8 @@ export function playCard(state: GameState, playerId: string, move: Move, rng: Rn
   return { state: s, events };
 }
 
-/** C9 / C10 : élimine un joueur absent (délais répétés ou déconnexion prolongée). */
-export function forfeitPlayer(state: GameState, playerId: string, reason: 'timeout' | 'disconnect'): PlayResult {
+/** Élimine un joueur absent : inactivité prolongée ('timeout'), déconnexion prolongée ou exclusion par l'hôte ('kicked'). */
+export function forfeitPlayer(state: GameState, playerId: string, reason: 'timeout' | 'disconnect' | 'kicked'): PlayResult {
   if (state.status !== 'playing') throw new EngineError('GAME_NOT_PLAYING');
   const idx = state.players.findIndex((p) => p.id === playerId);
   if (idx === -1) throw new EngineError('UNKNOWN_PLAYER');

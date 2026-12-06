@@ -2,7 +2,15 @@ import { cx } from '../lib/cx';
 import { opponentsInPlayOrder } from '../lib/seats';
 import type { GameView } from '../net/types';
 
-export function Opponents({ game, myId, secondsLeft }: { game: GameView; myId: string; secondsLeft: number | null }) {
+interface Props {
+  game: GameView;
+  myId: string;
+  /** L'hôte peut exclure un joueur qui semble absent. */
+  isHost?: boolean;
+  onKick?: (playerId: string) => void;
+}
+
+export function Opponents({ game, myId, isHost, onKick }: Props) {
   const others = opponentsInPlayOrder(game.players, myId);
   if (others.length === 0) return null;
   return (
@@ -33,6 +41,7 @@ export function Opponents({ game, myId, secondsLeft }: { game: GameView; myId: s
                 {p.name.slice(0, 1).toUpperCase()}
               </span>
               <span className="w-full truncate text-xs font-bold">{p.name}</span>
+              {p.isBot && <span className="rounded bg-surface-highest px-1.5 text-[10px] font-bold tracking-wider text-on-surface-variant">BOT</span>}
               {out ? (
                 <span className="text-[11px] font-bold text-error">✕ Éliminé</span>
               ) : (
@@ -42,8 +51,17 @@ export function Opponents({ game, myId, secondsLeft }: { game: GameView; myId: s
                   ))}
                 </span>
               )}
-              {current && !out && <span className="text-[11px] font-bold text-primary">Joue… {secondsLeft ?? ''}{secondsLeft !== null && ' s'}</span>}
+              {current && !out && <span className="text-[11px] font-bold text-primary">{p.idle ? 'Semble absent…' : 'Réfléchit…'}</span>}
               {!out && !p.connected && <span className="text-[11px] text-secondary">Hors ligne</span>}
+              {isHost && onKick && !p.isBot && !out && p.idle && (
+                <button
+                  type="button"
+                  onClick={() => onKick(p.playerId)}
+                  className="mt-1 min-h-9 rounded-md border border-error px-2 text-[11px] font-bold text-error hover:bg-error-container hover:text-white"
+                >
+                  Exclure
+                </button>
+              )}
             </li>
           );
         })}

@@ -2,7 +2,7 @@ import { io, type Socket } from 'socket.io-client';
 import { createStore, type StoreApi } from 'zustand/vanilla';
 import { cardName } from './lib/cards';
 import { errorText } from './lib/messages';
-import type { Ack, Card, GameView, Snapshot, TableView } from './net/types';
+import type { Ack, BotLevel, Card, GameView, Snapshot, TableView } from './net/types';
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -15,10 +15,11 @@ export function memoryStorage(): StorageLike {
   return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => void m.set(k, v), removeItem: (k) => void m.delete(k) };
 }
 
+export type EliminationReason = 'over49' | 'timeout' | 'disconnect' | 'kicked';
 export interface Elimination {
   playerId: string;
   turn: number;
-  reason: 'over49' | 'timeout' | 'disconnect';
+  reason: EliminationReason;
   attempted?: number;
 }
 export interface FeedItem {
@@ -35,6 +36,10 @@ export interface GameOverInfo {
   winnerId: string;
   wins: Record<string, number>;
 }
+export interface IdleWarning {
+  key: number;
+  forfeitInMs: number;
+}
 
 export interface GameStoreState {
   connection: 'idle' | 'connecting' | 'connected' | 'reconnecting';
@@ -42,23 +47,29 @@ export interface GameStoreState {
   table: TableView | null;
   game: GameView | null;
   names: Record<string, string>;
-  /** Décalage serveur - téléphone en ms, pour un compte à rebours juste même si l'horloge du téléphone est fausse. */
-  clockSkewMs: number;
   toast: Toast | null;
   feed: FeedItem[];
   eliminations: Elimination[];
   crash: { key: number; playerId: string; attempted: number } | null;
   reshuffleKey: number;
   gameOver: GameOverInfo | null;
+  /** Relance « Êtes-vous toujours là ? » reçue du serveur après une longue inactivité. */
+  idleWarning: IdleWarning | null;
   pendingCode: string | null;
 
   connect(name: string): Promise<boolean>;
   resume(): Promise<boolean>;
-  createTable(maxPlayers: number): Promise<boolean>;
+  createTable(maxPlayers: number, bots?: { count: number; level: BotLevel }): Promise<boolean>;
+  /** Partie solo : crée une table avec des bots et la lance aussitôt. */
+  playSolo(botCount: number, level: BotLevel): Promise<boolean>;
   joinTable(code: string): Promise<boolean>;
   leaveTable(): Promise<void>;
   startGame(): Promise<boolean>;
   playCard(card: Card, jokerValue?: number): Promise<boolean>;
+  addBot(level: BotLevel): Promise<boolean>;
+  removeBot(playerId: string): Promise<boolean>;
+  kickPlayer(playerId: string): Promise<boolean>;
+  stillHere(): Promise<void>;
   setPendingCode(code: string | null): void;
   notify(text: string, tone?: 'error' | 'info'): void;
   dismissToast(): void;
@@ -83,6 +94,8 @@ export interface GameStoreOptions {
 
 const TOKEN_KEY = 'jeu49-token';
 const NAME_RE = /^[\p{L}\p{N}_-]{2,16}$/u;
+/** Remise à zéro de tout ce qui dépend d'une table. */
+const resetState = (): Partial<GameStoreState> => ({ table: null, game: null, feed: [], eliminations: [], gameOver: null, crash: null, idleWarning: null });
 
 export function createGameStore(options: GameStoreOptions = {}): StoreApi<GameStoreState> {
   const storage = options.storage ?? memoryStorage();
@@ -112,7 +125,12 @@ export function createGameStore(options: GameStoreOptions = {}): StoreApi<GameSt
       return names;
     };
     const nameOf = (id: string) => get().names[id] ?? 'Un joueur';
-    const skewOf = (g: GameView | null) => (g ? { clockSkewMs: g.serverTime - Date.now() } : {});
+
+    /** La relance disparaît dès que mon drapeau d'inactivité est levé côté serveur. */
+    const idleAfter = (game: GameView | null): Partial<GameStoreState> => {
+      const me = get().session?.playerId;
+      return game?.players.find((p) => p.playerId === me)?.idle ? {} : { idleWarning: null };
+    };
 
     const request = <T extends object = object>(event: string, payload?: unknown): Promise<Ack<T>> =>
       new Promise((resolve) => {
@@ -158,7 +176,6 @@ export function createGameStore(options: GameStoreOptions = {}): StoreApi<GameSt
             table: p.snapshot.table,
             game: p.snapshot.game,
             names: mergeNames(p.snapshot.game, p.snapshot.table),
-            ...skewOf(p.snapshot.game),
           });
           settle(true);
         });
@@ -170,7 +187,7 @@ export function createGameStore(options: GameStoreOptions = {}): StoreApi<GameSt
             credentials = {};
             s.removeAllListeners();
             s.close();
-            set({ connection: 'idle', session: null, table: null, game: null });
+            set({ connection: 'idle', session: null, ...resetState() });
             toast(errorText(code));
             settle(false);
           } else if (!settled) {
@@ -191,9 +208,9 @@ export function createGameStore(options: GameStoreOptions = {}): StoreApi<GameSt
         s.on('table_updated', (table: TableView) => set({ table, names: mergeNames(null, table) }));
 
         s.on('game_started', (game: GameView) =>
-          set({ game, names: mergeNames(game, null), ...skewOf(game), eliminations: [], feed: [], gameOver: null, crash: null }),
+          set({ game, names: mergeNames(game, null), eliminations: [], feed: [], gameOver: null, crash: null, idleWarning: null }),
         );
-        s.on('game_state', (game: GameView) => set({ game, names: mergeNames(game, null), ...skewOf(game) }));
+        s.on('game_state', (game: GameView) => set({ game, names: mergeNames(game, null), ...idleAfter(game) }));
 
         s.on('card_played', (e: { playerId: string; card: Card; jokerValue?: number; from: number; to: number }) => {
           const who = nameOf(e.playerId);
@@ -202,7 +219,7 @@ export function createGameStore(options: GameStoreOptions = {}): StoreApi<GameSt
           pushFeed(text, e.to > 49 ? 'bad' : 'play');
         });
 
-        s.on('player_eliminated', (e: { playerId: string; reason: 'over49' | 'timeout' | 'disconnect'; attemptedTotal?: number }) => {
+        s.on('player_eliminated', (e: { playerId: string; reason: EliminationReason; attemptedTotal?: number }) => {
           const turn = get().game?.turn ?? 0;
           set((st) => ({ eliminations: [...st.eliminations, { playerId: e.playerId, turn, reason: e.reason, attempted: e.attemptedTotal }] }));
           const who = nameOf(e.playerId);
@@ -214,7 +231,8 @@ export function createGameStore(options: GameStoreOptions = {}): StoreApi<GameSt
             crashTimer = setTimeout(() => get().crash?.key === key && set({ crash: null }), 2200);
             crashTimer.unref?.();
           } else {
-            pushFeed(e.reason === 'timeout' ? `${who} est éliminé : deux délais dépassés` : `${who} est éliminé : déconnecté`, 'bad');
+            const why = { timeout: 'absent trop longtemps', disconnect: 'déconnecté', kicked: 'exclu par l\'hôte' }[e.reason];
+            pushFeed(`${who} est éliminé : ${why}`, 'bad');
           }
         });
 
@@ -224,8 +242,15 @@ export function createGameStore(options: GameStoreOptions = {}): StoreApi<GameSt
         });
 
         s.on('game_over', (g: GameOverInfo) => {
-          set({ gameOver: g });
+          set({ gameOver: g, idleWarning: null });
           pushFeed(`${nameOf(g.winnerId)} remporte la partie`, 'info');
+        });
+
+        s.on('idle_warning', (e: { forfeitInMs: number }) => set({ idleWarning: { key: ++seq, forfeitInMs: e.forfeitInMs } }));
+
+        s.on('kicked', () => {
+          set({ ...resetState() });
+          toast("Vous avez été exclu de la table par l'hôte.");
         });
       });
     }
@@ -236,13 +261,13 @@ export function createGameStore(options: GameStoreOptions = {}): StoreApi<GameSt
       table: null,
       game: null,
       names: {},
-      clockSkewMs: 0,
       toast: null,
       feed: [],
       eliminations: [],
       crash: null,
       reshuffleKey: 0,
       gameOver: null,
+      idleWarning: null,
       pendingCode: null,
 
       async connect(name) {
@@ -262,8 +287,13 @@ export function createGameStore(options: GameStoreOptions = {}): StoreApi<GameSt
         return openSocket();
       },
 
-      async createTable(maxPlayers) {
-        return act('create_table', { maxPlayers });
+      async createTable(maxPlayers, bots) {
+        return act('create_table', bots ? { maxPlayers, bots } : { maxPlayers });
+      },
+
+      async playSolo(botCount, level) {
+        if (!(await get().createTable(botCount + 1, { count: botCount, level }))) return false;
+        return get().startGame();
       },
 
       async joinTable(code) {
@@ -271,9 +301,7 @@ export function createGameStore(options: GameStoreOptions = {}): StoreApi<GameSt
       },
 
       async leaveTable() {
-        if (await act('leave_table')) {
-          set({ table: null, game: null, feed: [], eliminations: [], gameOver: null, crash: null });
-        }
+        if (await act('leave_table')) set({ ...resetState() });
       },
 
       async startGame() {
@@ -282,6 +310,23 @@ export function createGameStore(options: GameStoreOptions = {}): StoreApi<GameSt
 
       async playCard(card, jokerValue) {
         return act('play_card', { cardId: card.id, jokerValue });
+      },
+
+      async addBot(level) {
+        return act('add_bot', { level });
+      },
+
+      async removeBot(playerId) {
+        return act('remove_bot', { playerId });
+      },
+
+      async kickPlayer(playerId) {
+        return act('kick_player', { playerId });
+      },
+
+      async stillHere() {
+        set({ idleWarning: null });
+        await act('still_here');
       },
 
       setPendingCode(code) {
@@ -302,7 +347,7 @@ export function createGameStore(options: GameStoreOptions = {}): StoreApi<GameSt
         socket?.removeAllListeners();
         socket?.close();
         socket = null;
-        set({ connection: 'idle', session: null, table: null, game: null, feed: [], eliminations: [], gameOver: null, crash: null });
+        set({ connection: 'idle', session: null, ...resetState() });
       },
     };
   });

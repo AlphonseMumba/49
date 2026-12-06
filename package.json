@@ -3,14 +3,11 @@
   "version": "0.3.0",
   "private": true,
   "type": "module",
-  "engines": {
-    "node": "^22.12.0 || >=24.0.0"
-  },
   "description": "Jeu 49 : moteur de règles, serveur temps réel (Express, Socket.io) et front React",
   "scripts": {
     "start": "tsx src/serveur/main.ts",
     "dev": "tsx watch src/serveur/main.ts",
-    "test": "node --import tsx --test src/engine.test.ts src/serveur/tables.test.ts src/serveur/serveur.test.ts",
+    "test": "node --import tsx --test src/engine.test.ts src/bots.test.ts src/serveur/tables.test.ts src/serveur/serveur.test.ts",
     "test:moteur": "node --import tsx --test src/engine.test.ts",
     "simulate": "tsx src/simulate.ts",
     "typecheck": "tsc --noEmit",
@@ -18,7 +15,8 @@
     "build:client": "npm --prefix client run build",
     "test:client": "npm --prefix client test",
     "test:all": "npm test && npm run test:client",
-    "start:prod": "npm run build:client && npm start"
+    "start:prod": "npm run build:client && npm start",
+    "simulate:bots": "tsx src/simulate-bots.ts"
   },
   "dependencies": {
     "express": "^4.21.0",
@@ -30,8 +28,5 @@
     "socket.io-client": "^4.8.0",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0"
-  },
-  "overrides": {
-    "ws": "^8.23.1"
   }
 }

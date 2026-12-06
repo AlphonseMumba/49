@@ -18,6 +18,20 @@ export interface ServerOptions {
   clientDir?: string | false;
 }
 
+const NO_CLIENT_PAGE = `<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jeu 49 : serveur prêt, front à compiler</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;background:#131317;color:#e4e1e7;max-width:34rem;margin:3rem auto;padding:0 1.2rem}
+h1{color:#f2ca50;font-family:Georgia,serif}code,pre{background:#1f1f23;border:1px solid #4d4635;border-radius:6px;padding:.15rem .4rem}
+pre{padding:.7rem 1rem;overflow-x:auto}a{color:#f2ca50}</style></head><body>
+<h1>Le serveur du Jeu 49 fonctionne</h1>
+<p>Mais l'interface n'est pas encore compilée, donc il n'y a rien à afficher ici. Dans un terminal, à la racine du projet :</p>
+<pre>npm run install:client
+npm run build:client</pre>
+<p>Puis recharge cette page (inutile de redémarrer le serveur). Raccourci : <code>npm run start:prod</code> fait tout en une commande.</p>
+<p>En attendant, la <a href="/debug">page de test</a> permet déjà de jouer, et <a href="/health">/health</a> montre l'état du serveur.</p>
+</body></html>`;
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(here, '../../public');
 const defaultClientDir = path.resolve(here, '../../client/dist');
@@ -58,11 +72,17 @@ export function createGameServer(options: ServerOptions = {}) {
 
   // Front compilé (npm run build:client) : servi à la racine, avec repli sur index.html.
   const clientDir = options.clientDir === undefined ? defaultClientDir : options.clientDir;
-  if (clientDir && existsSync(path.join(clientDir, 'index.html'))) {
-    app.use(express.static(clientDir));
+  const hasClient = !!clientDir && existsSync(path.join(clientDir, 'index.html'));
+  if (hasClient) {
+    app.use(express.static(clientDir as string));
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/socket.io')) return next();
-      res.sendFile(path.join(clientDir, 'index.html'));
+      res.sendFile(path.join(clientDir as string, 'index.html'));
+    });
+  } else {
+    // Front non compilé : une page d'aide plutôt qu'un « Cannot GET / ».
+    app.get('/', (_req, res) => {
+      res.type('html').send(NO_CLIENT_PAGE);
     });
   }
 
@@ -130,6 +150,18 @@ export function createGameServer(options: ServerOptions = {}) {
     on('play_card', (p) => {
       manager.play(playerId, p);
     });
+    on('add_bot', (p) => {
+      manager.addBot(playerId, p);
+    });
+    on('remove_bot', (p) => {
+      manager.removeBot(playerId, typeof p === 'object' && p !== null ? (p as { playerId?: unknown }).playerId : p);
+    });
+    on('kick_player', (p) => {
+      manager.kickPlayer(playerId, typeof p === 'object' && p !== null ? (p as { playerId?: unknown }).playerId : p);
+    });
+    on('still_here', () => {
+      manager.stillHere(playerId);
+    });
     on('get_state', () => ({ snapshot: manager.snapshotFor(playerId) }));
 
     socket.on('disconnect', () => {
@@ -148,6 +180,7 @@ export function createGameServer(options: ServerOptions = {}) {
 
   return {
     app,
+    hasClient,
     httpServer,
     io,
     manager,

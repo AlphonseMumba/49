@@ -62,7 +62,7 @@ function autoplay(clients: Client[], rnd: Rng) {
 }
 
 test('partie complète à 3 joueurs, puis nouvelle partie commencée par le vainqueur', async (t) => {
-  const { srv, url } = await startServer({ turnMs: 10_000 });
+  const { srv, url } = await startServer({});
   const clients: Client[] = [];
   t.after(async () => {
     clients.forEach((c) => c.socket.close());
@@ -113,7 +113,7 @@ test('partie complète à 3 joueurs, puis nouvelle partie commencée par le vain
 });
 
 test('reconnexion avec le jeton : session reprise, main et état restitués', async (t) => {
-  const { srv, url } = await startServer({ turnMs: 10_000, reconnectGraceMs: 5_000 });
+  const { srv, url } = await startServer({ reconnectGraceMs: 5_000 });
   const clients: Client[] = [];
   t.after(async () => {
     clients.forEach((c) => c.socket.close());
@@ -140,7 +140,7 @@ test('reconnexion avec le jeton : session reprise, main et état restitués', as
 });
 
 test('C10 : sans retour avant la fin du délai, le joueur déconnecté est éliminé', async (t) => {
-  const { srv, url } = await startServer({ turnMs: 5_000, reconnectGraceMs: 200, autoPlayDelayMs: 50 });
+  const { srv, url } = await startServer({ reconnectGraceMs: 200, autoPlayDelayMs: 50 });
   const clients: Client[] = [];
   t.after(async () => {
     clients.forEach((c) => c.socket.close());
@@ -159,8 +159,8 @@ test('C10 : sans retour avant la fin du délai, le joueur déconnecté est élim
   assert.equal(over.winnerId, a.session.playerId);
 });
 
-test('C9 : deux délais consécutifs de 20 s (ici 100 ms) valent forfait', async (t) => {
-  const { srv, url } = await startServer({ turnMs: 100, autoPlayDelayMs: 50, reconnectGraceMs: 5_000 });
+test('filet d\'inactivité : relance « idle_warning » puis élimination du joueur absent', async (t) => {
+  const { srv, url } = await startServer({ idleNudgeMs: 100, idleForfeitMs: 250, reconnectGraceMs: 5_000 });
   const clients: Client[] = [];
   t.after(async () => {
     clients.forEach((c) => c.socket.close());
@@ -173,16 +173,70 @@ test('C9 : deux délais consécutifs de 20 s (ici 100 ms) valent forfait', async
   await call(b, 'join_table', { code });
   await call(a, 'start_game');
   const first = await waitFor(a, 'turn_started');
-  const over = await waitFor(a, 'game_over');
-  const elim = a.events.find((e) => e.event === 'player_eliminated')!.data;
+  assert.deepEqual(Object.keys(first).sort(), ['playerId', 'turn']); // aucun décompte envoyé
+  const idle = first.playerId === a.session.playerId ? a : b;
+  const other = idle === a ? b : a;
+  const warn = await waitFor(idle, 'idle_warning');
+  assert.equal(warn.forfeitInMs, 150);
+  await waitFor(other, 'game_state', { pred: (g) => g.players.find((p: any) => p.playerId === first.playerId)?.idle === true });
+  const elim = await waitFor(other, 'player_eliminated');
   assert.equal(elim.reason, 'timeout');
   assert.equal(elim.playerId, first.playerId);
-  assert.notEqual(over.winnerId, first.playerId);
-  assert.equal(a.events.filter((e) => e.event === 'card_played').length, 2); // deux coups automatiques avant le forfait
+  const over = await waitFor(other, 'game_over');
+  assert.equal(over.winnerId, other.session.playerId);
+});
+
+test('exclusion et ajout de bots par l\'hôte', async (t) => {
+  const { srv, url } = await startServer({});
+  const clients: Client[] = [];
+  t.after(async () => {
+    clients.forEach((c) => c.socket.close());
+    await srv.close();
+  });
+  const a = await connect(url, { name: 'Alpha' });
+  const b = await connect(url, { name: 'Bravo' });
+  clients.push(a, b);
+  const { code } = await call(a, 'create_table', { maxPlayers: 3 });
+  await call(b, 'join_table', { code });
+
+  assert.equal((await call(b, 'add_bot', { level: 'easy' })).error.code, 'NOT_HOST');
+  assert.equal((await call(a, 'add_bot', { level: 'easy' })).ok, true);
+  const t1 = await waitFor(a, 'table_updated', { pred: (v) => v.members.some((m: any) => m.isBot) });
+  const bot = t1.members.find((m: any) => m.isBot);
+  assert.equal(bot.botLevel, 'easy');
+  assert.equal((await call(a, 'add_bot', {})).error.code, 'TABLE_FULL');
+  assert.equal((await call(a, 'remove_bot', { playerId: bot.playerId })).ok, true);
+
+  assert.equal((await call(b, 'kick_player', { playerId: a.session.playerId })).error.code, 'NOT_HOST');
+  assert.equal((await call(a, 'kick_player', { playerId: b.session.playerId })).ok, true);
+  await waitFor(b, 'kicked');
+  const t2 = await waitFor(a, 'table_updated', { pred: (v) => v.members.length === 1 });
+  assert.equal(t2.members[0].name, 'Alpha');
+});
+
+test('partie solo contre 3 bots via Socket.io : les bots jouent seuls jusqu\'à la fin', async (t) => {
+  const { srv, url } = await startServer({ botDelayMinMs: 5, botDelayMaxMs: 10, botFastDelayMs: 5 });
+  const clients: Client[] = [];
+  t.after(async () => {
+    clients.forEach((c) => c.socket.close());
+    await srv.close();
+  });
+  const a = await connect(url, { name: 'Alpha' });
+  clients.push(a);
+  autoplay([a], mulberry32(4));
+  const created = await call(a, 'create_table', { maxPlayers: 4, bots: { count: 3, level: 'hard' } });
+  assert.equal(created.ok, true);
+  assert.equal((await call(a, 'start_game')).ok, true);
+  const over = await waitFor(a, 'game_over', { timeout: 15_000 });
+  assert.ok(over.winnerId);
+  const last = a.events.filter((e) => e.event === 'game_state').at(-1)!.data;
+  assert.equal(last.players.length, 4);
+  assert.equal(last.players.filter((p: any) => p.isBot).length, 3);
+  assert.ok(last.players.every((p: object) => !('hand' in p)));
 });
 
 test('erreurs : pseudo ou jeton invalide, table en cours, coup hors tour, charge', async (t) => {
-  const { srv, url } = await startServer({ turnMs: 10_000 });
+  const { srv, url } = await startServer({});
   const clients: Client[] = [];
   t.after(async () => {
     clients.forEach((c) => c.socket.close());
@@ -235,4 +289,16 @@ test('le front compilé est servi à la racine, avec repli sur index.html, sans 
   const sio = await fetch(`${base}/socket.io/?EIO=4&transport=polling`);
   assert.equal(sio.status, 200);
   assert.doesNotMatch(await sio.text(), /Jeu 49 front/);
+});
+
+test('sans front compilé, la racine explique quoi faire au lieu de « Cannot GET / »', async (t) => {
+  const srv = createGameServer({ clientDir: false });
+  const port = await srv.listen(0, '127.0.0.1');
+  t.after(() => srv.close());
+  assert.equal(srv.hasClient, false);
+  const res = await fetch(`http://127.0.0.1:${port}/`);
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.match(html, /npm run build:client/);
+  assert.match(html, /href="\/debug"/);
 });

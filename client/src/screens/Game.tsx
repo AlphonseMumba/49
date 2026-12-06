@@ -5,8 +5,8 @@ import { GameOver } from '../components/GameOver';
 import { JokerModal } from '../components/JokerModal';
 import { Opponents } from '../components/Opponents';
 import { PlayingCard } from '../components/PlayingCard';
+import { TurnHalo, IdleDialog, useTurnAlert } from '../components/TurnAlert';
 import { useGame } from '../game';
-import { useCountdown } from '../hooks';
 import { formula, previewTotal, wouldCrash } from '../lib/cards';
 import { cx } from '../lib/cx';
 
@@ -14,7 +14,9 @@ export function Game({ openRules }: { openRules: () => void }) {
   const game = useGame((s) => s.game)!;
   const table = useGame((s) => s.table)!;
   const me = useGame((s) => s.session)!;
-  const skew = useGame((s) => s.clockSkewMs);
+  const idleWarning = useGame((s) => s.idleWarning);
+  const stillHere = useGame((s) => s.stillHere);
+  const kickPlayer = useGame((s) => s.kickPlayer);
   const feed = useGame((s) => s.feed);
   const crash = useGame((s) => s.crash);
   const names = useGame((s) => s.names);
@@ -31,11 +33,11 @@ export function Game({ openRules }: { openRules: () => void }) {
   const myTurn = playing && game.currentPlayerId === me.playerId;
   const mine = game.players.find((p) => p.playerId === me.playerId);
   const out = !!mine && mine.status !== 'active';
-  const secondsLeft = useCountdown(game.deadline, skew);
+  useTurnAlert(myTurn);
+  const isHost = table.hostId === me.playerId;
   const selected = game.hand.find((c) => c.id === selectedId) ?? null;
   const currentName = game.currentPlayerId ? (names[game.currentPlayerId] ?? 'Un joueur') : '';
   const myWins = table.members.find((m) => m.playerId === me.playerId)?.wins ?? 0;
-  const urgent = myTurn && secondsLeft !== null && secondsLeft <= 5;
 
   // Nouvelle donne : on repart d'une sélection vide.
   useEffect(() => {
@@ -69,6 +71,7 @@ export function Game({ openRules }: { openRules: () => void }) {
 
   return (
     <div className="mx-auto flex min-h-dvh max-w-3xl flex-col pb-40">
+      <TurnHalo active={myTurn} />
       <header className="flex items-center justify-between px-4 py-3 text-xs">
         <div>
           <span className="font-serif text-2xl font-bold text-primary">49</span>
@@ -89,7 +92,7 @@ export function Game({ openRules }: { openRules: () => void }) {
         role="status"
         className={cx(
           'mx-4 flex items-center justify-between rounded-xl border px-4 py-3',
-          myTurn ? 'border-primary bg-surface-high' : 'border-outline-variant bg-surface-container',
+          myTurn ? 'border-primary bg-surface-high shadow-[0_0_18px_rgba(242,202,80,0.35)]' : 'border-outline-variant bg-surface-container',
         )}
       >
         <div>
@@ -98,18 +101,10 @@ export function Game({ openRules }: { openRules: () => void }) {
             {!playing ? 'Voir le bilan' : out ? 'Vous êtes éliminé : vous suivez la fin de la partie' : myTurn ? 'Choisissez votre coup' : `Au tour de ${currentName}`}
           </p>
         </div>
-        {playing && secondsLeft !== null && (
-          <span
-            className={cx('flex h-12 w-12 items-center justify-center rounded-full border-2 font-mono text-lg font-bold', urgent ? 'animate-danger border-error text-error' : 'border-primary text-primary')}
-            aria-label={`${secondsLeft} secondes restantes`}
-          >
-            {secondsLeft}
-          </span>
-        )}
       </div>
 
       <div className="mt-3">
-        <Opponents game={game} myId={me.playerId} secondsLeft={secondsLeft} />
+        <Opponents game={game} myId={me.playerId} isHost={isHost} onKick={(id) => void kickPlayer(id)} />
       </div>
 
       <section aria-label="Table" className="mt-3 flex items-center justify-center gap-4 px-3 sm:gap-8">
@@ -198,6 +193,8 @@ export function Game({ openRules }: { openRules: () => void }) {
           )}
         </div>
       </div>
+
+      {idleWarning && myTurn && <IdleDialog forfeitInMs={idleWarning.forfeitInMs} onStay={() => void stillHere()} />}
 
       {jokerOpen && selected && <JokerModal total={game.total} onCancel={() => setJokerOpen(false)} onConfirm={(v) => void submit(v)} />}
 

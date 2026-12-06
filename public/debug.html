@@ -26,10 +26,11 @@
   <button id="join">Rejoindre</button>
   <button id="leave">Quitter</button>
   <button id="start">Lancer la partie</button>
+  <button id="bot">Ajouter un bot</button>
   <div id="table"></div>
 </section>
 <section id="game" hidden>
-  <div>Terrain : <span id="total">0</span> / 49 — <span id="turn"></span> — <span id="timer"></span></div>
+  <div>Terrain : <span id="total">0</span> / 49 — <span id="turn"></span></div>
   <div id="players"></div>
   <div>Dernière carte posée : <span id="last">—</span> · Pioche : <span id="draw"></span> · Défausse : <span id="discard"></span></div>
   <div>Ma main : <span id="hand"></span></div>
@@ -72,7 +73,7 @@ function render() {
     t.append('Table ' + table.code + ' (' + table.status + ', max ' + table.maxPlayers + ') : ');
     for (const m of table.members) {
       const s = document.createElement('span');
-      s.textContent = m.name + (m.isHost ? ' ★' : '') + ' [' + m.wins + ' victoire(s)] ';
+      s.textContent = m.name + (m.isBot ? ' [bot]' : '') + (m.isHost ? ' ★' : '') + ' [' + m.wins + ' victoire(s)] ';
       if (!m.connected) s.className = 'off';
       t.append(s);
     }
@@ -83,7 +84,7 @@ function render() {
   $('turn').textContent = game.status === 'finished'
     ? 'Partie terminée, vainqueur : ' + (game.players.find((p) => p.playerId === game.winnerId) || {}).name
     : 'Tour ' + game.turn + ' : ' + (game.players.find((p) => p.playerId === game.currentPlayerId) || {}).name;
-  $('players').textContent = game.players.map((p) => p.name + ' (' + p.status + ', ' + p.handCount + ' cartes' + (p.connected ? '' : ', déconnecté') + ')').join(' · ');
+  $('players').textContent = game.players.map((p) => p.name + ' (' + p.status + ', ' + p.handCount + ' cartes' + (p.isBot ? ', bot' : '') + (p.connected ? '' : ', déconnecté') + (p.idle ? ', semble absent' : '') + ')').join(' · ');
   $('last').textContent = game.lastPlayed ? label(game.lastPlayed) : '—';
   $('draw').textContent = game.drawCount; $('discard').textContent = game.discardCount;
   const hand = $('hand'); hand.textContent = '';
@@ -99,15 +100,12 @@ function render() {
   }
 }
 
-setInterval(() => {
-  $('timer').textContent = game && game.deadline ? Math.max(0, Math.ceil((game.deadline - Date.now()) / 1000)) + ' s' : '';
-}, 250);
-
 $('connect').onclick = connect;
 $('create').onclick = () => ask('create_table', {});
 $('join').onclick = () => ask('join_table', { code: $('code').value });
 $('leave').onclick = () => { ask('leave_table'); game = null; table = null; render(); };
 $('start').onclick = () => ask('start_game');
+$('bot').onclick = () => ask('add_bot', { level: 'normal' });
 if (sessionStorage.getItem('jeu49-token')) connect();
 </script>
 </body>

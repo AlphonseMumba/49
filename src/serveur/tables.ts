@@ -1,12 +1,16 @@
 import { randomBytes, randomInt } from 'node:crypto';
+import { chooseBotMove, type BotView } from '../bots.js';
 import { EngineError, RULES, autoMove, forfeitPlayer, newGame, playCard, secureRng } from '../engine.js';
 import type { Card, GameState, Move, PlayResult, Rng } from '../types.js';
 import {
+  BOT_LEVELS,
+  BOT_NAMES,
   CODE_ALPHABET,
   CODE_LENGTH,
   DEFAULT_CONFIG,
   NAME_PATTERN,
   ServerError,
+  type BotLevel,
   type Config,
   type GameView,
   type Snapshot,
@@ -49,6 +53,8 @@ interface Member {
   playerId: string;
   /** Joueur parti en cours de partie : son siège reste dans la partie mais il n'est plus à la table. */
   left: boolean;
+  /** Niveau du bot, null pour un humain. */
+  bot: BotLevel | null;
 }
 
 interface Table {
@@ -62,10 +68,10 @@ interface Table {
   wins: Map<string, number>;
   lastWinnerId: string | null;
   lastPlayed: Card | null;
-  deadline: number | null;
+  /** Joueur ayant reçu une relance d'inactivité. */
+  idleId: string | null;
   turnTimer: unknown | null;
   turnToken: number;
-  timeouts: Map<string, number>;
 }
 
 export interface ManagerOptions {
@@ -81,6 +87,12 @@ function parseMove(raw: unknown): Move {
   if (typeof cardId !== 'string' || cardId.length === 0 || cardId.length > 8) throw new ServerError('INVALID_PAYLOAD');
   if (jokerValue !== undefined && typeof jokerValue !== 'number') throw new ServerError('INVALID_PAYLOAD');
   return jokerValue === undefined ? { cardId } : { cardId, jokerValue };
+}
+
+function parseBotLevel(raw: unknown): BotLevel {
+  if (raw === undefined) return 'normal';
+  if (typeof raw === 'string' && (BOT_LEVELS as readonly string[]).includes(raw)) return raw as BotLevel;
+  throw new ServerError('INVALID_BOT_LEVEL');
 }
 
 /** Convertit une erreur du moteur en erreur serveur (même code). */
@@ -146,8 +158,8 @@ export class TableManager {
     if (!table) return;
     this.broadcastTable(table);
     if (table.game) this.broadcastState(table);
-    // Le joueur est de retour : son tour repart sur un chronomètre complet.
-    if (table.status === 'playing' && this.currentPlayerId(table) === playerId) this.armTurn(table);
+    // Le joueur est de retour : le filet d'inactivité repart de zéro.
+    if (table.status === 'playing' && this.currentPlayerId(table) === playerId) this.scheduleTurn(table);
   }
 
   /** Dernier socket du joueur fermé. Il a reconnectGraceMs pour revenir (C10). */
@@ -163,7 +175,7 @@ export class TableManager {
     this.broadcastTable(table);
     if (table.game) this.broadcastState(table);
     // Son tour sera joué automatiquement après un court délai.
-    if (table.status === 'playing' && this.currentPlayerId(table) === playerId) this.armTurn(table);
+    if (table.status === 'playing' && this.currentPlayerId(table) === playerId) this.scheduleTurn(table);
   }
 
   snapshotFor(playerId: string): Snapshot {
@@ -201,32 +213,47 @@ export class TableManager {
   createTable(playerId: string, rawOptions: unknown): string {
     const s = this.session(playerId);
     if (s.tableCode) throw new ServerError('ALREADY_IN_TABLE');
+    const opts = (typeof rawOptions === 'object' && rawOptions !== null ? rawOptions : {}) as Record<string, unknown>;
+
     let maxPlayers: number = RULES.MAX_PLAYERS;
-    if (typeof rawOptions === 'object' && rawOptions !== null && 'maxPlayers' in rawOptions) {
-      const v = (rawOptions as { maxPlayers: unknown }).maxPlayers;
+    if ('maxPlayers' in opts) {
+      const v = opts.maxPlayers;
       if (typeof v !== 'number' || !Number.isInteger(v) || v < RULES.MIN_PLAYERS || v > RULES.MAX_PLAYERS) {
         throw new ServerError('INVALID_MAX_PLAYERS');
       }
       maxPlayers = v;
     }
+
+    let botCount = 0;
+    let botLevel: BotLevel = 'normal';
+    if (opts.bots !== undefined) {
+      const b = (typeof opts.bots === 'object' && opts.bots !== null ? opts.bots : {}) as Record<string, unknown>;
+      const count = b.count;
+      if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > RULES.MAX_PLAYERS - 1 || count > maxPlayers - 1) {
+        throw new ServerError('INVALID_BOT_COUNT');
+      }
+      botCount = count;
+      botLevel = parseBotLevel(b.level);
+    }
+
     const table: Table = {
       code: this.newCode(),
       hostId: playerId,
       maxPlayers,
       status: 'waiting',
-      members: [{ playerId, left: false }],
+      members: [{ playerId, left: false, bot: null }],
       names: new Map([[playerId, s.name]]),
       game: null,
       wins: new Map(),
       lastWinnerId: null,
       lastPlayed: null,
-      deadline: null,
+      idleId: null,
       turnTimer: null,
       turnToken: 0,
-      timeouts: new Map(),
     };
     this.tables.set(table.code, table);
     s.tableCode = table.code;
+    for (let i = 0; i < botCount; i++) this.pushBot(table, botLevel);
     this.broadcastTable(table);
     return table.code;
   }
@@ -245,7 +272,7 @@ export class TableManager {
     if (present.some((m) => table.names.get(m.playerId)!.toLowerCase() === s.name.toLowerCase())) {
       throw new ServerError('NAME_TAKEN');
     }
-    table.members.push({ playerId, left: false });
+    table.members.push({ playerId, left: false, bot: null });
     table.names.set(playerId, s.name);
     s.tableCode = code;
     this.broadcastTable(table);
@@ -257,16 +284,55 @@ export class TableManager {
     const table = this.tableOf(s);
     if (!table) throw new ServerError('NOT_IN_TABLE');
     this.clearGrace(s);
-    this.detach(table, s);
+    this.detach(table, s, 'disconnect');
+  }
+
+  /** L'hôte ajoute un bot (salle d'attente ou entre deux parties). */
+  addBot(playerId: string, rawOptions: unknown): void {
+    const table = this.hostTable(playerId);
+    const level = parseBotLevel(typeof rawOptions === 'object' && rawOptions !== null ? (rawOptions as { level?: unknown }).level : undefined);
+    if (table.members.filter((m) => !m.left).length >= table.maxPlayers) throw new ServerError('TABLE_FULL');
+    this.pushBot(table, level);
+    this.broadcastTable(table);
+  }
+
+  removeBot(playerId: string, rawBotId: unknown): void {
+    const table = this.hostTable(playerId);
+    const member = typeof rawBotId === 'string' ? table.members.find((m) => m.playerId === rawBotId && !m.left) : undefined;
+    if (!member || !member.bot) throw new ServerError('NOT_A_BOT');
+    table.members = table.members.filter((m) => m !== member);
+    this.broadcastTable(table);
+  }
+
+  /** L'hôte exclut un joueur humain, par exemple un joueur absent qui bloque la table. */
+  kickPlayer(playerId: string, rawTargetId: unknown): void {
+    const table = this.requireTable(playerId);
+    if (table.hostId !== playerId) throw new ServerError('NOT_HOST');
+    if (rawTargetId === playerId) throw new ServerError('CANNOT_KICK_SELF');
+    const member = typeof rawTargetId === 'string' ? table.members.find((m) => m.playerId === rawTargetId && !m.left && !m.bot) : undefined;
+    if (!member) throw new ServerError('UNKNOWN_PLAYER');
+    const target = this.session(member.playerId);
+    this.emitter.toPlayer(target.playerId, 'kicked', { code: table.code });
+    this.clearGrace(target);
+    this.detach(table, target, 'kicked');
+  }
+
+  /** Le joueur répond à la relance d'inactivité : le filet repart de zéro. */
+  stillHere(playerId: string): void {
+    const table = this.requireTable(playerId);
+    if (table.status === 'playing' && this.currentPlayerId(table) === playerId) {
+      this.scheduleTurn(table);
+      this.broadcastState(table);
+    }
   }
 
   startGame(playerId: string): void {
     const table = this.requireTable(playerId);
     if (table.hostId !== playerId) throw new ServerError('NOT_HOST');
     if (table.status === 'playing') throw new ServerError('GAME_IN_PROGRESS');
-    // Les joueurs déconnectés ne participent pas à la nouvelle partie.
+    // Les joueurs humains déconnectés ne participent pas à la nouvelle partie.
     for (const m of [...table.members]) {
-      if (!m.left && !this.session(m.playerId).connected) this.detach(table, this.session(m.playerId));
+      if (!m.left && !m.bot && !this.session(m.playerId).connected) this.detach(table, this.session(m.playerId), 'disconnect');
     }
     if (!this.tables.has(table.code)) throw new ServerError('NOT_ENOUGH_PLAYERS');
     const ids = table.members.filter((m) => !m.left).map((m) => m.playerId);
@@ -276,13 +342,13 @@ export class TableManager {
     const firstPlayerId = table.lastWinnerId && ids.includes(table.lastWinnerId) ? table.lastWinnerId : undefined;
     table.game = newGame({ playerIds: ids, firstPlayerId, rng: this.rng });
     table.status = 'playing';
-    table.timeouts.clear();
     table.lastPlayed = null;
+    table.idleId = null;
     this.broadcastTable(table);
-    // L'échéance du 1er tour doit figurer dans game_started : on programme le tour avant d'envoyer les vues.
-    this.scheduleTurn(table);
-    for (const id of ids) this.emitter.toPlayer(id, 'game_started', this.gameView(table, id));
-    this.announceTurn(table);
+    for (const id of ids) {
+      if (!this.isBot(table, id)) this.emitter.toPlayer(id, 'game_started', this.gameView(table, id));
+    }
+    this.armTurn(table);
   }
 
   play(playerId: string, rawMove: unknown): void {
@@ -290,7 +356,6 @@ export class TableManager {
     if (!table.game || table.status !== 'playing') throw new ServerError('GAME_NOT_PLAYING');
     const move = parseMove(rawMove);
     const result = guard(() => playCard(table.game!, playerId, move, this.rng));
-    table.timeouts.set(playerId, 0); // un coup volontaire remet le compteur de délais à zéro
     this.apply(table, result);
   }
 
@@ -298,6 +363,7 @@ export class TableManager {
 
   private apply(table: Table, result: PlayResult): void {
     table.game = result.state;
+    table.idleId = null;
     for (const ev of result.events) {
       if (ev.type === 'turn_started' || ev.type === 'game_over') continue;
       if (ev.type === 'card_played') table.lastPlayed = ev.card;
@@ -314,7 +380,7 @@ export class TableManager {
   private finish(table: Table, winnerId: string): void {
     this.clearTurn(table);
     table.status = 'finished';
-    table.deadline = null;
+    table.idleId = null;
     table.lastWinnerId = winnerId;
     table.wins.set(winnerId, (table.wins.get(winnerId) ?? 0) + 1);
     // Les joueurs partis en cours de partie quittent la table.
@@ -329,28 +395,38 @@ export class TableManager {
     return g && g.status === 'playing' ? g.players[g.currentIndex].id : null;
   }
 
-  /** Lance le chronomètre du joueur courant et annonce son tour. */
   private armTurn(table: Table): void {
     this.scheduleTurn(table);
-    this.announceTurn(table);
+    const playerId = this.currentPlayerId(table);
+    if (playerId && table.game) this.toTable(table, 'turn_started', { playerId, turn: table.game.turn });
   }
 
-  /** Programme le chronomètre du joueur courant (échéance et délai d'expiration), sans rien envoyer. */
+  /**
+   * Programme ce qui doit se passer si le joueur courant ne joue pas :
+   * - bot : il joue après un délai « humain » ;
+   * - humain déconnecté : son tour est joué automatiquement après un court délai ;
+   * - humain connecté : aucun décompte, seulement le filet d'inactivité (relance, puis élimination).
+   */
   private scheduleTurn(table: Table): void {
     this.clearTurn(table);
+    table.idleId = null;
     const playerId = this.currentPlayerId(table);
     if (!playerId || !table.game) return;
-    const s = this.session(playerId);
-    const delay = s.connected ? this.cfg.turnMs : this.cfg.autoPlayDelayMs;
     const token = ++table.turnToken;
-    table.deadline = this.clock.now() + delay;
-    table.turnTimer = this.clock.setTimeout(() => this.onTurnExpired(table.code, token), delay);
-  }
+    const at = (delay: number, fn: () => void) => {
+      table.turnTimer = this.clock.setTimeout(fn, delay);
+    };
 
-  private announceTurn(table: Table): void {
-    const playerId = this.currentPlayerId(table);
-    if (!playerId || !table.game || table.deadline === null) return;
-    this.toTable(table, 'turn_started', { playerId, turn: table.game.turn, deadline: table.deadline });
+    if (this.isBot(table, playerId)) {
+      const hasActiveHuman = table.game.players.some((p) => p.status === 'active' && !this.isBot(table, p.id));
+      const { botDelayMinMs: lo, botDelayMaxMs: hi, botFastDelayMs } = this.cfg;
+      const delay = hasActiveHuman ? lo + this.rng() * (hi - lo) : botFastDelayMs;
+      at(delay, () => this.onBotTurn(table.code, token));
+    } else if (!this.session(playerId).connected) {
+      at(this.cfg.autoPlayDelayMs, () => this.onAutoPlay(table.code, token));
+    } else {
+      at(this.cfg.idleNudgeMs, () => this.onIdleNudge(table.code, token));
+    }
   }
 
   private clearTurn(table: Table): void {
@@ -358,26 +434,55 @@ export class TableManager {
     table.turnTimer = null;
   }
 
-  private onTurnExpired(code: string, token: number): void {
+  /** Renvoie la table et le joueur courant si le minuteur est encore valable. */
+  private live(code: string, token: number): { table: Table; g: GameState; playerId: string } | null {
     const table = this.tables.get(code);
-    if (!table || table.turnToken !== token || !table.game || table.status !== 'playing') return;
+    if (!table || table.turnToken !== token || !table.game || table.status !== 'playing') return null;
     const g = table.game;
-    const playerId = g.players[g.currentIndex].id;
-    const s = this.session(playerId);
+    return { table, g, playerId: g.players[g.currentIndex].id };
+  }
+
+  private onBotTurn(code: string, token: number): void {
+    const ctx = this.live(code, token);
+    if (!ctx) return;
+    const { table, g, playerId } = ctx;
+    const level = table.members.find((m) => m.playerId === playerId)?.bot ?? 'normal';
+    const me = g.players[g.currentIndex];
+    const view: BotView = { total: g.total, hand: me.hand, opponents: g.players.filter((p) => p.status === 'active').length - 1 };
     let result: PlayResult;
-    if (!s.connected) {
-      // C10 : joueur déconnecté, son tour est joué automatiquement (sans compter comme un délai).
+    try {
+      result = playCard(g, playerId, chooseBotMove(view, level, this.rng), this.rng);
+    } catch (e) {
+      console.error('[bot] coup invalide, repli sur un coup sûr', e);
       result = playCard(g, playerId, autoMove(g, this.rng), this.rng);
-    } else {
-      // C9 : le 2e délai consécutif vaut forfait.
-      const n = (table.timeouts.get(playerId) ?? 0) + 1;
-      table.timeouts.set(playerId, n);
-      result =
-        n >= this.cfg.maxConsecutiveTimeouts
-          ? forfeitPlayer(g, playerId, 'timeout')
-          : playCard(g, playerId, autoMove(g, this.rng), this.rng);
     }
     this.apply(table, result);
+  }
+
+  /** Humain déconnecté (C10) : son tour est joué automatiquement. */
+  private onAutoPlay(code: string, token: number): void {
+    const ctx = this.live(code, token);
+    if (!ctx) return;
+    this.apply(ctx.table, playCard(ctx.g, ctx.playerId, autoMove(ctx.g, this.rng), this.rng));
+  }
+
+  /** Filet de sécurité, étape 1 : « Êtes-vous toujours là ? » */
+  private onIdleNudge(code: string, token: number): void {
+    const ctx = this.live(code, token);
+    if (!ctx) return;
+    const { table, playerId } = ctx;
+    const remaining = Math.max(0, this.cfg.idleForfeitMs - this.cfg.idleNudgeMs);
+    table.idleId = playerId;
+    this.emitter.toPlayer(playerId, 'idle_warning', { forfeitInMs: remaining });
+    this.broadcastState(table);
+    table.turnTimer = this.clock.setTimeout(() => this.onIdleForfeit(code, token), remaining);
+  }
+
+  /** Filet de sécurité, étape 2 : sans réponse, le joueur est éliminé pour ne pas bloquer la table. */
+  private onIdleForfeit(code: string, token: number): void {
+    const ctx = this.live(code, token);
+    if (!ctx) return;
+    this.apply(ctx.table, forfeitPlayer(ctx.g, ctx.playerId, 'timeout'));
   }
 
   private onGraceExpired(playerId: string): void {
@@ -385,18 +490,18 @@ export class TableManager {
     if (!s || s.connected) return;
     s.graceTimer = null;
     const table = this.tableOf(s);
-    if (table) this.detach(table, s);
+    if (table) this.detach(table, s, 'disconnect');
   }
 
-  /** Retire un joueur de la table (départ volontaire ou fin du délai de reconnexion). */
-  private detach(table: Table, s: Session): void {
+  /** Retire un joueur humain de la table (départ, exclusion ou fin du délai de reconnexion). */
+  private detach(table: Table, s: Session, reason: 'disconnect' | 'kicked'): void {
     const member = table.members.find((m) => m.playerId === s.playerId);
     s.tableCode = null;
     if (!member) return;
     if (table.status === 'playing' && table.game) {
       member.left = true;
       const player = table.game.players.find((p) => p.id === s.playerId);
-      const result = player?.status === 'active' ? forfeitPlayer(table.game, s.playerId, 'disconnect') : null;
+      const result = player?.status === 'active' ? forfeitPlayer(table.game, s.playerId, reason) : null;
       this.afterMembershipChange(table);
       if (result && this.tables.get(table.code) === table) this.apply(table, result);
     } else {
@@ -406,24 +511,52 @@ export class TableManager {
   }
 
   private afterMembershipChange(table: Table): void {
-    const present = table.members.filter((m) => !m.left);
-    if (present.length === 0) {
-      this.deleteTable(table);
+    const humans = table.members.filter((m) => !m.left && !m.bot);
+    if (humans.length === 0) {
+      this.deleteTable(table); // une table sans humain ne fait plus tourner de bots
       return;
     }
-    if (!present.some((m) => m.playerId === table.hostId)) {
-      table.hostId = (present.find((m) => this.session(m.playerId).connected) ?? present[0]).playerId;
+    if (!humans.some((m) => m.playerId === table.hostId)) {
+      table.hostId = (humans.find((m) => this.session(m.playerId).connected) ?? humans[0]).playerId;
     }
     this.broadcastTable(table);
   }
 
   private deleteTable(table: Table): void {
     this.clearTurn(table);
+    table.turnToken++;
     this.tables.delete(table.code);
     for (const m of table.members) {
       const s = this.byId.get(m.playerId);
       if (s && s.tableCode === table.code) s.tableCode = null;
     }
+  }
+
+  // ---------- bots ----------
+
+  private isBot(table: Table, playerId: string): boolean {
+    return table.members.some((m) => m.playerId === playerId && m.bot !== null);
+  }
+
+  private connectedOf(table: Table, playerId: string): boolean {
+    return this.isBot(table, playerId) ? true : (this.byId.get(playerId)?.connected ?? false);
+  }
+
+  private pushBot(table: Table, level: BotLevel): void {
+    const taken = new Set([...table.names.values()].map((n) => n.toLowerCase()));
+    const free = BOT_NAMES.filter((n) => !taken.has(n.toLowerCase()));
+    const name = free.length > 0 ? free[Math.floor(this.rng() * free.length)] : `Bot_${table.members.length}`;
+    const playerId = `bot-${randomBytes(4).toString('hex')}`;
+    table.members.push({ playerId, left: false, bot: level });
+    table.names.set(playerId, name);
+  }
+
+  /** Actions réservées à l'hôte, hors partie en cours. */
+  private hostTable(playerId: string): Table {
+    const table = this.requireTable(playerId);
+    if (table.hostId !== playerId) throw new ServerError('NOT_HOST');
+    if (table.status === 'playing') throw new ServerError('GAME_IN_PROGRESS');
+    return table;
   }
 
   // ---------- vues et envoi ----------
@@ -439,9 +572,11 @@ export class TableManager {
         .map((m) => ({
           playerId: m.playerId,
           name: table.names.get(m.playerId)!,
-          connected: this.session(m.playerId).connected,
+          connected: this.connectedOf(table, m.playerId),
           wins: table.wins.get(m.playerId) ?? 0,
           isHost: m.playerId === table.hostId,
+          isBot: m.bot !== null,
+          botLevel: m.bot,
         })),
     };
   }
@@ -455,15 +590,15 @@ export class TableManager {
       total: g.total,
       turn: g.turn,
       currentPlayerId: g.status === 'playing' ? g.players[g.currentIndex].id : null,
-      deadline: g.status === 'playing' ? table.deadline : null,
-      serverTime: this.clock.now(),
       direction: 'anticlockwise',
       players: g.players.map((p) => ({
         playerId: p.id,
         name: table.names.get(p.id)!,
         status: p.status,
         handCount: p.hand.length,
-        connected: this.byId.get(p.id)?.connected ?? false,
+        connected: this.connectedOf(table, p.id),
+        isBot: this.isBot(table, p.id),
+        idle: table.idleId === p.id,
       })),
       hand: me ? me.hand : [],
       drawCount: g.drawPile.length,
@@ -474,7 +609,7 @@ export class TableManager {
   }
 
   private toTable(table: Table, event: string, payload: unknown): void {
-    for (const m of table.members) if (!m.left) this.emitter.toPlayer(m.playerId, event, payload);
+    for (const m of table.members) if (!m.left && !m.bot) this.emitter.toPlayer(m.playerId, event, payload);
   }
 
   private broadcastTable(table: Table): void {
@@ -483,7 +618,7 @@ export class TableManager {
 
   private broadcastState(table: Table): void {
     for (const m of table.members) {
-      if (!m.left) this.emitter.toPlayer(m.playerId, 'game_state', this.gameView(table, m.playerId));
+      if (!m.left && !m.bot) this.emitter.toPlayer(m.playerId, 'game_state', this.gameView(table, m.playerId));
     }
   }
 
